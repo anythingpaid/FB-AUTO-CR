@@ -66,6 +66,7 @@ def resolve_page_create_mode():
 def run_create():
     config_state = {}
 
+    logo()
     # Mode selection: HTTP (default) or Browser automation
     print(f" {GREEN}[{RED}01{GREEN}] HTTP Mode {WHITE}(Fast, direct requests)")
     print(f" {GREEN}[{RED}02{GREEN}] FB Auto Create {WHITE}(Playwright, human-like, slower)")
