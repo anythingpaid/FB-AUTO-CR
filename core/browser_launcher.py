@@ -24,6 +24,7 @@ import random
 import urllib.request
 import zipfile
 from pathlib import Path
+from ui.logo import logo
 
 _TOOL_ROOT = Path(__file__).resolve().parent.parent
 _CHROMIUM126_DIR = _TOOL_ROOT / "browsers" / "chromium-126"
@@ -334,7 +335,7 @@ def get_browser_choice():
     }
     _picked = _map.get(_choice, "rotation")
     print(f"[Browser] Selected: {_picked}")
-    os.system("cls" if os.name == "nt" else "clear")
+    logo()
     return _picked
 
 
