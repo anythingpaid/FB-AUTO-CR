@@ -1501,13 +1501,6 @@ def _run_browser_mode_session(numbers, password_config, counter, page_mode, _bro
 
                 _progress[0] = idx
 
-                # Pause between accounts
-                if idx < len(numbers):
-                    pause = random.uniform(3, 5)
-                    with print_lock:
-                        print(f"{YELLOW}Waiting {pause:.0f}s before next account...{WHITE}")
-                    time.sleep(pause)
-
         finally:
             if browser is not None:
                 try:
