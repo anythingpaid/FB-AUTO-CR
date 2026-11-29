@@ -44,6 +44,7 @@ except ImportError:
 
 from ui.colors import GREEN, RED, WHITE, YELLOW, CYAN, LINE
 from ui.display import print_lock
+from ui.logo import logo
 from core.counter import Counter
 from core.human_behavior import (
     human_pause as _hb_pause,
@@ -65,7 +66,7 @@ def get_age_range_choice():
     print(f" {GREEN}[{RED}02{GREEN}] Age 35-50{WHITE}")
     print(f" {GREEN}[{RED}03{GREEN}] Random{WHITE}")
     choice = input(f" {GREEN}[{RED}●{GREEN}] Select Age (1/2/3) [1] ").strip()
-    os.system("cls" if os.name == "nt" else "clear")
+    logo()
     if choice == "2":
         return (35, 50)
     if choice == "3":
