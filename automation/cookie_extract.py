@@ -3,10 +3,11 @@ other mode: it reads ONLY a file of uids and passwords given for this
 job, logs each already-created ID in with its password, extracts its
 cookies, and saves uid|password|cookies into a separate output file.
 It never reads any other mode's accounts file and imports no other
-mode's code - only the project's shared infra (paths, colors).
+mode's code - only the project's shared infra (paths, colors,
+captcha solver, OTP lookup).
 
-Input: uid|password per line (extra fields, if any, are ignored -
-every ID is freshly logged in, so input cookies are never used).
+Input: uid|password per line, optional 3rd field = contact number
+(the number the two-step code goes to, for the auto-OTP lookup).
 Default input file: output/cookie_input.txt - any path may be typed
 at the prompt instead. If the input file does not exist, Mode 5
 creates an empty one and asks you to fill it, instead of failing.
@@ -15,26 +16,32 @@ Only successes are saved; the file is truncated at start and each
 success is appended immediately, so partial progress survives an
 interruption.
 
-LOGIN STATE MACHINE - this is the only logic kept:
+LOGIN STATE MACHINE - the tool watches the PAGE STATE, never a clock:
 - After the password login, there is NO time limit. The code polls
   the browser's cookies every 2s and the moment BOTH c_user and xs
   appear, it knows by itself that the ID is logged in and moves on
   to the next work (save cookies, next account) - no timer, no
   terminal input, no fixed wait.
-- OTP is a STOP point: if an OTP is asked for an ID's login, the
-  code STOPS there in the visible browser (no time limit, no
-  terminal input, no auto-fill by the tool). The user enters the
-  OTP himself; the moment the OTP is accepted and c_user + xs
-  appear, the cookie poll detects login by itself and the code
-  moves on to the next work.
-- A two_step reCAPTCHA gate is a STOP point too: the code STOPS
-  there in the visible browser for the user to solve it himself,
-  still polling c_user+xs with no time limit so a manual solve is
-  detected.
-- A bare checkpoint page is the other stop: skip that account,
-  no retry, batch moves on.
+- A captcha on the page is solved by the auto-solver first
+  (reCAPTCHA image grid, Arkose press-and-hold). If the solver does
+  not clear it, the code keeps watching for the user to solve it
+  himself in the visible browser - still no time limit.
+- OTP is auto-fetched first: when the code form appears, the code is
+  fetched from the number's OTP URL (backup file, then
+  input_Numbers.txt) and entered by the tool. The OTP files are
+  read ONLY at that moment - never at startup, never an error when
+  empty or missing. If no URL is found, the user enters the code
+  himself in the visible browser and the poll detects login by
+  itself.
+- A bare checkpoint page is a stop: skip that account, no retry,
+  batch moves on.
+- Back on the login page (login form showing again, no challenge
+  pending) is a stop too: the login failed, skip that account and
+  open the next one - never sit stuck on it.
 - A cookie set is only a success when BOTH c_user and xs are
   present.
+- No gap between accounts: the next ID opens as soon as the
+  previous one is done.
 """
 
 import os
@@ -43,11 +50,13 @@ import time
 
 from playwright.sync_api import sync_playwright
 
+from core.browser_launcher import launch_browser
+from core.captcha_solver import captcha_type, solve_captcha
+from core.otp_lookup import _confirm_state, two_step_auto_otp
 from core.path_manager import get_base_storage_dir, get_output_dir
 from ui.colors import CYAN, GREEN, RED, WHITE, YELLOW
 
 DEFAULT_INPUT = "output/cookie_input.txt"
-DEFAULT_GAP = 60
 
 
 def _pause(min_s, max_s):
@@ -86,7 +95,8 @@ def _click(page, locators):
 
 
 def parse_input_file(path):
-    """uid|password per line. Extra fields are ignored."""
+    """uid|password per line, optional 3rd field = contact number
+    (for the auto-OTP lookup). Extra fields after that are ignored."""
     accounts = []
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -97,7 +107,9 @@ def parse_input_file(path):
             if len(parts) < 2 or not parts[0].strip():
                 continue
             accounts.append({"uid": parts[0].strip(),
-                             "password": parts[1].strip()})
+                             "password": parts[1].strip(),
+                             "contact": parts[2].strip()
+                             if len(parts) > 2 else ""})
     return accounts
 
 
@@ -132,17 +144,61 @@ def _checkpoint(page):
 
 
 def _otp_present(page):
-    """OTP STOP point only - detection by the OTP field itself,
-    never solving or filling. If that field is on the page, the
-    caller stays there for the user to enter it himself."""
+    """True when a two-step code form is on the page: the Confirmation
+    code label, input[name="code"], or the approvals_code field."""
+    try:
+        if page.get_by_label("Confirmation code", exact=True).count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        if page.locator('input[name="code"]').count() > 0:
+            return True
+    except Exception:
+        pass
     try:
         return page.locator('input[name="approvals_code"]').count() > 0
     except Exception:
         return False
 
 
-EMAIL_SELECTORS = ["#email", "input[name='email']"]
-PASS_SELECTORS = ["#pass", "input[name='pass']", "input[type='password']"]
+def _login_form_visible(page):
+    """True when the login form (email + password fields) is showing."""
+    try:
+        if page.locator('input[name="email"]').first.count() == 0:
+            return False
+    except Exception:
+        return False
+    try:
+        if page.locator('input[name="pass"]').first.count() == 0:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _back_on_login(page):
+    """True when the page is back on the login form with no challenge
+    pending: the login failed and the account must be skipped. The
+    caller requires this on 3 polls in a row, so a slow submit is
+    never mistaken for a failed login."""
+    if _otp_present(page):
+        return False
+    try:
+        if "two_step" in page.url.lower():
+            return False
+    except Exception:
+        pass
+    if _checkpoint(page):
+        return False
+    if captcha_type(page) in ("recaptcha", "arkose", "hcaptcha",
+                              "image-select", "text", "checkbox"):
+        return False
+    return _login_form_visible(page)
+
+
+EMAIL_SELECTORS = ["input[name='email']", "#email"]
+PASS_SELECTORS = ["input[name='pass']", "#pass", "input[type='password']"]
 
 
 def _login(page, uid, password):
@@ -159,7 +215,7 @@ def _login(page, uid, password):
     _pause(0.5, 1.0)
     _click(page, [
         page.get_by_role("button", name="Log in").first,
-        page.locator("#loginbutton").first,
+        page.locator('input[type="submit"]').first,
         page.locator('button[type="submit"]').first,
     ])
     _pause(2.0, 3.0)
@@ -187,38 +243,31 @@ def run_cookie_mode():
     if not os.path.isabs(in_path):
         in_path = os.path.join(get_base_storage_dir(), in_path)
     out_path = os.path.join(get_output_dir(), "cookies_output.txt")
-    gap_raw = input(f"Gap between accounts in seconds (0-300) "
-                    f"[{DEFAULT_GAP}]: ").strip()
-    try:
-        gap = int(gap_raw) if gap_raw else DEFAULT_GAP
-    except ValueError:
-        gap = DEFAULT_GAP
-    gap = max(0, min(300, gap))
+    in_name = os.path.basename(in_path)
+    out_name = os.path.basename(out_path)
     if not _ensure_input_file(in_path):
-        print(f"{YELLOW}Input file not found - created empty {in_path}. "
+        print(f"{YELLOW}Input file not found - created empty {in_name}. "
               f"Fill it with one uid|password per line, then run Mode 5 "
               f"again.{WHITE}")
         return []
     try:
         accounts = parse_input_file(in_path)
     except FileNotFoundError:
-        print(f"{RED}Input file not found: {in_path}{WHITE}")
+        print(f"{RED}Input file not found: {in_name}{WHITE}")
         return []
     if not accounts:
-        print(f"{RED}No accounts in {in_path}{WHITE}")
+        print(f"{RED}{in_name} is empty - no accounts{WHITE}")
         return []
-    print(f"{CYAN}Cookie extraction: {len(accounts)} IDs from {in_path}, "
-          f"output {out_path}{WHITE}")
+    print(f"{CYAN}Cookie extraction: {len(accounts)} IDs from {in_name}{WHITE}")
     with open(out_path, "w", encoding="utf-8"):
         pass
     results = []
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=False)
+        browser = launch_browser(pw, headless=False)
         try:
             for i, account in enumerate(accounts):
-                if i > 0:
-                    time.sleep(gap)
                 uid = account["uid"]
+                contact = account.get("contact", "")
                 ctx = browser.new_context()
                 page = ctx.new_page()
                 try:
@@ -226,12 +275,15 @@ def run_cookie_mode():
                     res = None
                     otp_noted = False
                     gate_noted = False
-                    # No time limit after login: poll until the
-                    # session appears, or a checkpoint stops it.
-                    # An OTP page is a STOP point: stay there for
-                    # the user to enter it, never solve or fill it.
-                    # A reCAPTCHA gate is a stop point: stay there
-                    # for the user to solve it, still polling.
+                    solver_noted = False
+                    solver_tried = False
+                    otp_tried = False
+                    back_on_login_polls = 0
+                    # No time limit after login: watch the PAGE STATE.
+                    # Logged in -> save + next. Checkpoint -> skip.
+                    # Back on the login form -> skip, open the next ID.
+                    # Captcha -> auto-solver once, then manual watch.
+                    # Code form -> auto-OTP once, then manual watch.
                     while True:
                         cookies = ctx.cookies()
                         if _has_c_user(cookies) and _has_xs(cookies):
@@ -243,16 +295,43 @@ def run_cookie_mode():
                             res = {"uid": uid, "ok": False, "cookies": "",
                                    "detail": "checkpoint - skipped, no retry"}
                             break
-                        if "two_step" in page.url and not gate_noted:
+                        if _back_on_login(page):
+                            back_on_login_polls += 1
+                            if back_on_login_polls >= 3:
+                                res = {"uid": uid, "ok": False, "cookies": "",
+                                       "detail": "back on login page - "
+                                                 "skipped, next ID"}
+                                break
+                        else:
+                            back_on_login_polls = 0
+                        _t = captcha_type(page)
+                        if _t in ("recaptcha", "arkose") and not solver_tried:
+                            solver_tried = True
+                            if solve_captcha(page):
+                                print(f"{GREEN}[Cookie] captcha solved for "
+                                      f"{uid}{WHITE}")
+                            elif not solver_noted:
+                                print(f"{YELLOW}[Cookie] captcha for {uid} "
+                                      f"- solve it in the browser yourself, "
+                                      f"waiting...{WHITE}")
+                                solver_noted = True
+                        if (_confirm_state(page) == "needs-code"
+                                or _otp_present(page)):
+                            if not otp_tried:
+                                otp_tried = True
+                                if two_step_auto_otp(page, contact or None):
+                                    print(f"{GREEN}[Cookie] OTP auto-entered "
+                                          f"for {uid}{WHITE}")
+                                elif not otp_noted:
+                                    print(f"{YELLOW}[Cookie] OTP asked for "
+                                          f"{uid} - enter it in the browser "
+                                          f"yourself, waiting...{WHITE}")
+                                    otp_noted = True
+                        elif "two_step" in page.url and not gate_noted:
                             print(f"{YELLOW}[Cookie] check for {uid} "
                                   f"- solve it in the browser yourself, "
                                   f"waiting...{WHITE}")
                             gate_noted = True
-                        if _otp_present(page) and not otp_noted:
-                            print(f"{YELLOW}[Cookie] OTP asked for {uid} "
-                                  f"- stopped in browser, enter it "
-                                  f"yourself, waiting...{WHITE}")
-                            otp_noted = True
                         time.sleep(2)
                 except Exception as e:
                     # One account's unexpected failure must never kill
@@ -274,5 +353,5 @@ def run_cookie_mode():
             browser.close()
     done = sum(1 for r in results if r["ok"])
     print(f"{CYAN}Done: {done}/{len(results)} cookies saved to "
-          f"{out_path}{WHITE}")
+          f"{out_name}{WHITE}")
     return results
