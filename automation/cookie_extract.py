@@ -58,9 +58,29 @@ from ui.colors import CYAN, GREEN, RED, WHITE, YELLOW
 
 DEFAULT_INPUT = "output/cookie_input.txt"
 
+# Manual-solve window: after the auto-solver / auto-OTP fails, the tool
+# watches the page for a human to solve it. If nobody solves it within
+# this many seconds, the account is skipped and the next ID opens
+# instead of the tool waiting on it forever.
+MANUAL_WAIT_SECONDS = 300
+
 
 def _pause(min_s, max_s):
     time.sleep(random.uniform(min_s, max_s))
+
+
+def _manual_wait_expired(manual_state, manual_since, cur, now):
+    """Manual-wait deadline state machine. Returns (state, since, expired).
+    cur is the manual-wait state this poll ("captcha" / "otp" / "check")
+    or None when the page needs no manual action.
+    - cur None -> no manual wait, reset.
+    - cur changed -> new state, clock starts now.
+    - cur same and over MANUAL_WAIT_SECONDS -> expired, skip this ID."""
+    if cur is None:
+        return None, None, False
+    if manual_state != cur:
+        return cur, now, False
+    return cur, manual_since, now - manual_since > MANUAL_WAIT_SECONDS
 
 
 def _type(page, selectors, text):
@@ -279,12 +299,15 @@ def run_cookie_mode():
                     solver_tried = False
                     otp_tried = False
                     back_on_login_polls = 0
+                    manual_state = None
+                    manual_since = None
                     # No time limit after login: watch the PAGE STATE.
                     # Logged in -> save + next. Checkpoint -> skip.
                     # Back on the login form -> skip, open the next ID.
                     # Captcha -> auto-solver once, then manual watch.
                     # Code form -> auto-OTP once, then manual watch.
                     while True:
+                        cur = None
                         cookies = ctx.cookies()
                         if _has_c_user(cookies) and _has_xs(cookies):
                             res = {"uid": uid, "ok": True,
@@ -305,16 +328,21 @@ def run_cookie_mode():
                         else:
                             back_on_login_polls = 0
                         _t = captcha_type(page)
-                        if _t in ("recaptcha", "arkose") and not solver_tried:
-                            solver_tried = True
-                            if solve_captcha(page):
-                                print(f"{GREEN}[Cookie] captcha solved for "
-                                      f"{uid}{WHITE}")
-                            elif not solver_noted:
-                                print(f"{YELLOW}[Cookie] captcha for {uid} "
-                                      f"- solve it in the browser yourself, "
-                                      f"waiting...{WHITE}")
-                                solver_noted = True
+                        if _t in ("recaptcha", "arkose"):
+                            if not solver_tried:
+                                solver_tried = True
+                                if solve_captcha(page):
+                                    print(f"{GREEN}[Cookie] captcha solved for "
+                                          f"{uid}{WHITE}")
+                                else:
+                                    if not solver_noted:
+                                        print(f"{YELLOW}[Cookie] captcha for {uid} "
+                                              f"- solve it in the browser yourself, "
+                                              f"waiting...{WHITE}")
+                                        solver_noted = True
+                                    cur = "captcha"
+                            else:
+                                cur = "captcha"
                         if (_confirm_state(page) == "needs-code"
                                 or _otp_present(page)):
                             if not otp_tried:
@@ -322,16 +350,37 @@ def run_cookie_mode():
                                 if two_step_auto_otp(page, contact or None):
                                     print(f"{GREEN}[Cookie] OTP auto-entered "
                                           f"for {uid}{WHITE}")
-                                elif not otp_noted:
-                                    print(f"{YELLOW}[Cookie] OTP asked for "
-                                          f"{uid} - enter it in the browser "
-                                          f"yourself, waiting...{WHITE}")
-                                    otp_noted = True
-                        elif "two_step" in page.url and not gate_noted:
-                            print(f"{YELLOW}[Cookie] check for {uid} "
-                                  f"- solve it in the browser yourself, "
-                                  f"waiting...{WHITE}")
-                            gate_noted = True
+                                else:
+                                    if not otp_noted:
+                                        print(f"{YELLOW}[Cookie] OTP asked for "
+                                              f"{uid} - enter it in the browser "
+                                              f"yourself, waiting...{WHITE}")
+                                        otp_noted = True
+                                    cur = "otp"
+                            else:
+                                cur = "otp"
+                        elif "two_step" in page.url:
+                            if not gate_noted:
+                                print(f"{YELLOW}[Cookie] check for {uid} "
+                                      f"- solve it in the browser yourself, "
+                                      f"waiting...{WHITE}")
+                                gate_noted = True
+                            cur = "check"
+                        # Manual-wait deadline: the page-state exits above
+                        # (logged in / checkpoint / back on login) still fire
+                        # immediately. This only bounds the states where a
+                        # human must act: if nobody solves it within
+                        # MANUAL_WAIT_SECONDS, skip this ID and open the
+                        # next one instead of waiting on it forever.
+                        manual_state, manual_since, _expired = \
+                            _manual_wait_expired(manual_state, manual_since,
+                                                 cur, time.monotonic())
+                        if _expired:
+                            res = {"uid": uid, "ok": False, "cookies": "",
+                                   "detail": "manual solve nahi hua "
+                                             f"({MANUAL_WAIT_SECONDS // 60} min) - "
+                                             "skipped, next ID"}
+                            break
                         time.sleep(2)
                 except Exception as e:
                     # One account's unexpected failure must never kill
