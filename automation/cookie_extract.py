@@ -62,7 +62,7 @@ DEFAULT_INPUT = "output/cookie_input.txt"
 # watches the page for a human to solve it. If nobody solves it within
 # this many seconds, the account is skipped and the next ID opens
 # instead of the tool waiting on it forever.
-MANUAL_WAIT_SECONDS = 300
+MANUAL_WAIT_SECONDS = 120
 
 
 def _pause(min_s, max_s):
