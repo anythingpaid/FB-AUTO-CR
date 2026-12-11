@@ -263,7 +263,7 @@ def run_cookie_mode():
         pass
     results = []
     with sync_playwright() as pw:
-        browser = launch_browser(pw, headless=False)
+        browser, _ = launch_browser(pw, browser_type="apostate", headless=False)
         try:
             for i, account in enumerate(accounts):
                 uid = account["uid"]
