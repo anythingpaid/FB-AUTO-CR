@@ -459,7 +459,18 @@ def run_reviews_mode():
                             if _st == "checkpoint":
                                 print(f"{RED}[Reviews] {uid} checkpoint on password login - skipping{WHITE}")
                             elif _st == "captcha-unavailable":
-                                print(f"{YELLOW}[Reviews] {uid} check appeared - solve in browser, skipping{WHITE}")
+                                from core.otp_lookup import two_step_auto_otp
+                                if two_step_auto_otp(page):
+                                    print(f"{GREEN}[Reviews] {uid} two-step code auto-entered{WHITE}")
+                                    try:
+                                        _cks = context.cookies()
+                                        _has_cu = any(c["name"] == "c_user" and c["value"] for c in _cks)
+                                        _u = page.url.lower()
+                                        logged_in = _has_cu and "login" not in _u and "checkpoint" not in _u
+                                    except Exception:
+                                        logged_in = False
+                                else:
+                                    print(f"{YELLOW}[Reviews] {uid} check appeared - solve in browser, skipping{WHITE}")
                             else:
                                 try:
                                     _cks = context.cookies()
