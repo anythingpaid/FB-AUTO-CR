@@ -71,8 +71,8 @@ def _pause(min_s, max_s):
 
 def _manual_wait_expired(manual_state, manual_since, cur, now):
     """Manual-wait deadline state machine. Returns (state, since, expired).
-    cur is the manual-wait state this poll ("captcha" / "otp" / "check")
-    or None when the page needs no manual action.
+    cur is the manual-wait state this poll ("captcha" / "otp" / "check" /
+    "fb-challenge") or None when the page needs no manual action.
     - cur None -> no manual wait, reset.
     - cur changed -> new state, clock starts now.
     - cur same and over MANUAL_WAIT_SECONDS -> expired, skip this ID."""
@@ -161,6 +161,19 @@ def _checkpoint(page):
         return True
     text = _body_text(page)
     return "checkpoint" in text
+
+
+def _fb_challenge(page):
+    """True when Facebook's own puzzle challenge is on the page:
+    'Complete a challenge to verify you're a human' with a Start
+    button and 'Try audio challenge instead'. This is NOT reCAPTCHA
+    or Arkose - no auto-solver exists for it, so it is a manual-solve
+    state only. Checked BEFORE _checkpoint so a challenge page is
+    never skipped as a bare checkpoint, even if its URL has
+    'checkpoint' in it."""
+    text = _body_text(page)
+    return ("solve a puzzle to continue" in text
+            or "try audio challenge instead" in text)
 
 
 def _otp_present(page):
@@ -296,6 +309,7 @@ def run_cookie_mode():
                     otp_noted = False
                     gate_noted = False
                     solver_noted = False
+                    challenge_noted = False
                     solver_tried = False
                     otp_tried = False
                     back_on_login_polls = 0
@@ -314,7 +328,18 @@ def run_cookie_mode():
                                    "cookies": serialize_cookies(cookies),
                                    "detail": "cookies extracted"}
                             break
-                        if _checkpoint(page):
+                        if _fb_challenge(page):
+                            # Facebook's own puzzle challenge: no
+                            # auto-solver for it. Manual solve only -
+                            # the 2-min deadline below bounds the wait,
+                            # then the ID is skipped.
+                            cur = "fb-challenge"
+                            if not challenge_noted:
+                                print(f"{YELLOW}[Cookie] Facebook challenge "
+                                      f"for {uid} - Start dabao aur puzzle "
+                                      f"solve karo, waiting...{WHITE}")
+                                challenge_noted = True
+                        elif _checkpoint(page):
                             res = {"uid": uid, "ok": False, "cookies": "",
                                    "detail": "checkpoint - skipped, no retry"}
                             break
