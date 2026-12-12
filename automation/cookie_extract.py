@@ -176,6 +176,52 @@ def _fb_challenge(page):
             or "try audio challenge instead" in text)
 
 
+def _feed_live(page):
+    """Open the Facebook feed and confirm the ID is actually live.
+
+    A suspended/disabled ID still carries c_user/xs cookies, so cookies
+    alone never prove the ID is live. Navigate to the feed: a live ID
+    shows the feed; a suspended/checkpoint ID lands on a suspension,
+    appeal or checkpoint page instead. Returns True only when the feed
+    itself opens - the cookie is extracted only for a live ID."""
+    try:
+        page.goto("https://www.facebook.com/",
+                  wait_until="domcontentloaded", timeout=30000)
+    except Exception:
+        return False
+    # Give the feed a chance to render (event-based: return as soon as
+    # a feed marker appears). A suspended/checkpoint page never shows
+    # one, so it falls through to the checks below after the timeout.
+    try:
+        page.wait_for_selector('[role="article"], [role="textbox"]',
+                               timeout=8000)
+    except Exception:
+        pass
+    try:
+        _wu = (page.url or "").lower()
+    except Exception:
+        _wu = ""
+    if "checkpoint" in _wu or "/login" in _wu or "two_step" in _wu:
+        return False
+    _body = _body_text(page)
+    _dead = ("suspended", "your account has been disabled",
+             "we disabled your account", "account has been disabled",
+             "we've suspended", "appeal this decision")
+    if any(w in _body for w in _dead):
+        return False
+    # Feed structure: feed posts, or the post composer. A live feed
+    # always has one; a suspension/appeal page has neither (its appeal
+    # box is caught by the dead-text check above).
+    try:
+        if page.locator('[role="article"]').count() > 0:
+            return True
+    except Exception:
+        pass
+    _live_text = ("what's on your mind", "whats on your mind",
+                  "create a post", "create post")
+    return any(w in _body for w in _live_text)
+
+
 def _otp_present(page):
     """True when a two-step code form is on the page: the Confirmation
     code label, input[name="code"], or the approvals_code field."""
@@ -324,9 +370,24 @@ def run_cookie_mode():
                         cur = None
                         cookies = ctx.cookies()
                         if _has_c_user(cookies) and _has_xs(cookies):
-                            res = {"uid": uid, "ok": True,
-                                   "cookies": serialize_cookies(cookies),
-                                   "detail": "cookies extracted"}
+                            # Cookies alone never prove the ID is live -
+                            # a suspended ID still carries c_user/xs.
+                            # Open the feed and confirm it loads before
+                            # extracting; a suspended/checkpoint ID
+                            # never shows the feed.
+                            if _feed_live(page):
+                                res = {"uid": uid, "ok": True,
+                                       "cookies": serialize_cookies(cookies),
+                                       "detail": "cookies extracted"}
+                            else:
+                                print(f"{RED}[Cookie] suspended for {uid} "
+                                      f"- feed did not open, cookie not "
+                                      f"extracted{WHITE}")
+                                res = {"uid": uid, "ok": False,
+                                       "cookies": "",
+                                       "detail": "suspended - feed did not "
+                                                 "open, cookie not "
+                                                 "extracted"}
                             break
                         if _fb_challenge(page):
                             # Facebook's own puzzle challenge: no
